@@ -1114,8 +1114,8 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
                                  context: context.RequestContext) -> None:
         """Create an encrypted volume.
 
-        This works by creating an encrypted image locally,
-        and then uploading it to the volume.
+        This works by creating an encrypted image and
+        then uploading it to the volume directly.
         """
         encryption = volume_utils.check_encryption_provider(volume, context)
 
@@ -1127,37 +1127,38 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
         # create a file
         tmp_dir = volume_utils.image_conversion_dir()
 
-        with tempfile.NamedTemporaryFile(dir=tmp_dir) as tmp_image:
-            with tempfile.NamedTemporaryFile(dir=tmp_dir) as tmp_key:
-                with open(tmp_key.name, 'w') as f:
-                    f.write(passphrase)
+        with tempfile.NamedTemporaryFile(dir=tmp_dir) as tmp_key:
+            with open(tmp_key.name, 'w') as f:
+                f.write(passphrase)
 
-                cipher_spec = image_utils.decode_cipher(encryption['cipher'],
-                                                        encryption['key_size'])
+            cipher_spec = image_utils.decode_cipher(encryption['cipher'],
+                                                    encryption['key_size'])
 
-                create_cmd = (
-                    'qemu-img', 'create', '-f', 'luks',
-                    '-o', 'cipher-alg=%(cipher_alg)s,'
-                    'cipher-mode=%(cipher_mode)s,'
-                    'ivgen-alg=%(ivgen_alg)s' % cipher_spec,
-                    '--object', 'secret,id=luks_sec,'
-                    'format=raw,file=%(passfile)s' % {'passfile':
-                                                      tmp_key.name},
-                    '-o', 'key-secret=luks_sec',
-                    tmp_image.name,
-                    '%sM' % (volume.size * 1024))
-                self._execute(*create_cmd)
-
-            # Copy image into RBD
+            _, conf, user_id, _ = self._get_config_tuple()
+            rbd_options = ''
+            if user_id:
+                rbd_options += ':id=%(user_id)s' % {'user_id': user_id}
+            if conf:
+                rbd_options += ':conf=%(conf)s' % {'conf': conf}
             chunk_size = self.configuration.rbd_store_chunk_size * units.Mi
-            order = int(math.log(chunk_size, 2))
-
-            cmd = ['rbd', 'import',
-                   '--dest-pool', self.configuration.rbd_pool,
-                   '--order', order,
-                   tmp_image.name, volume.name]
-            cmd.extend(self._ceph_args())
-            self._execute(*cmd)
+            create_cmd = (
+                'qemu-img', 'create', '-f', 'luks',
+                '-o', 'cipher-alg=%(cipher_alg)s,'
+                'cipher-mode=%(cipher_mode)s,'
+                'ivgen-alg=%(ivgen_alg)s' % cipher_spec,
+                '--object', 'secret,id=luks_sec,'
+                'format=raw,file=%(passfile)s' % {'passfile':
+                                                  tmp_key.name},
+                '-o', 'key-secret=luks_sec',
+                '-o', 'cluster_size=%(chunk_size)s' % {'chunk_size':
+                                                       chunk_size},
+                'rbd:%(pool_name)s/%(image_name)s%(rbd_options)s' % {
+                    'pool_name': self.configuration.rbd_pool,
+                    'image_name': volume.name,
+                    'rbd_options': rbd_options
+                },
+                '%sM' % (volume.size * 1024))
+            self._execute(*create_cmd)
 
     def create_volume(self, volume: Volume) -> dict[str, Any]:
         """Creates a logical volume."""
