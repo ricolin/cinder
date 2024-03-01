@@ -1,0 +1,29 @@
+---
+fixes:
+  - |
+    `Bug #2055517 <https://bugs.launchpad.net/cinder/+bug/2055517>`_: Fixed
+    slow creation of encrypted volumes on the RBD driver. Encrypted volumes
+    are now created directly in RBD using ``qemu-img``, without generating
+    a temporary image file on the Cinder node first.
+upgrade:
+  - |
+    The RBD driver now uses ``qemu-img`` to write encrypted volumes
+    directly into Ceph. Two operator-facing consequences:
+
+    * The ``qemu-img`` binary must have the RBD protocol driver
+      available so that it can open ``rbd:`` URLs
+      directly.  On Debian/Ubuntu the driver ships in the separate
+      ``qemu-block-extra`` package, which must be installed on every
+      node that runs ``cinder-volume``.  Most other major
+      distributions build RBD support into their default ``qemu-img``
+      package, but operators are advised to verify this on their
+      platform before upgrading.  A quick check is to run
+      ``qemu-img info rbd:<pool>/<image>:id=<user>:conf=/etc/ceph/ceph.conf``
+      against an existing image; failure with
+      ``Unknown protocol 'rbd'`` indicates the driver is missing.
+    * When the target pool is erasure-coded, ``qemu-img`` can only be
+      given a single pool name, so the EC data pool cannot be supplied
+      on the command line. Set ``rbd_default_data_pool`` in the
+      ``[client]`` section of the ``ceph.conf`` used by Cinder so that
+      librbd transparently directs data writes to the EC pool while
+      metadata stays in the replicated pool.

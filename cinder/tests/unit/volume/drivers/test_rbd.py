@@ -3584,7 +3584,6 @@ class RBDTestCase(test.TestCase):
                 self.__dict__ = d
 
         mock_temp_file.return_value.__enter__.side_effect = [
-            DictObj({'name': '/imgfile'}),
             DictObj({'name': '/passfile'})]
 
         key_mgr = fake_keymgr.fake_api()
@@ -3605,15 +3604,15 @@ class RBDTestCase(test.TestCase):
                                                  self.context)
             mock_open.assert_called_with('/passfile', 'w')
 
-            mock_exec.assert_any_call(
+            mock_exec.assert_called_with(
                 'qemu-img', 'create', '-f', 'luks', '-o',
                 'cipher-alg=aes-256,cipher-mode=xts,ivgen-alg=essiv',
                 '--object',
                 'secret,id=luks_sec,format=raw,file=/passfile',
-                '-o', 'key-secret=luks_sec', '/imgfile', '12288M')
-            mock_exec.assert_any_call(
-                'rbd', 'import', '--dest-pool', 'rbd', '--order', 22,
-                '/imgfile', self.volume_c.name)
+                '-o', 'key-secret=luks_sec',
+                '-o', 'cluster_size=4194304',
+                'rbd:rbd/%s' % self.volume_c.name,
+                '12288M')
 
     @mock.patch('cinder.objects.Volume.get_by_id')
     @mock.patch('cinder.db.volume_glance_metadata_get', return_value={})
