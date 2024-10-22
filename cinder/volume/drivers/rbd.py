@@ -2042,6 +2042,50 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
             finally:
                 fileutils.delete_if_exists(dest_image_path)
 
+    def _encrypt_image_and_upload(
+        self, context: context.RequestContext,
+        volume: Volume, tmp_dir: str, src_image_path: Any
+    ) -> None:
+        encryption = volume_utils.check_encryption_provider(
+            volume,
+            context)
+
+        # Fetch the key associated with the volume and decode the passphrase
+        keymgr = key_manager.API(CONF)
+        key = keymgr.get(context, encryption['encryption_key_id'])
+        passphrase = binascii.hexlify(key.get_encoded()).decode('utf-8')
+
+        # Decode the dm-crypt style cipher spec into something qemu-img can use
+        cipher_spec = image_utils.decode_cipher(encryption['cipher'],
+                                                encryption['key_size'])
+
+        _, conf, user_id, _ = self._get_config_tuple()
+        rbd_options = ''
+        if user_id:
+            rbd_options += f':id={user_id}'
+        if conf:
+            rbd_options += f':conf={conf}'
+
+        rbd_dest = 'rbd:%(pool_name)s/%(image_name)s%(rbd_options)s' % {
+            'pool_name': self.configuration.rbd_pool,
+            'image_name': volume.name,
+            'rbd_options': rbd_options
+        }
+
+        tmp_dir = volume_utils.image_conversion_dir()
+
+        with tempfile.NamedTemporaryFile(prefix='luks_',
+                                         dir=tmp_dir) as pass_file:
+            with open(pass_file.name, 'w') as f:
+                f.write(passphrase)
+
+            chunk_size = self.configuration.rbd_store_chunk_size * units.Mi
+            image_utils.convert_image(src_image_path, rbd_dest,
+                                      'luks', src_format='raw',
+                                      cipher_spec=cipher_spec,
+                                      passphrase_file=pass_file.name,
+                                      cluster_size=chunk_size)
+
     @coordination.synchronized('rbd-image-convert-{image_id}')
     def _copy_image_to_volume(self,
                               context: context.RequestContext,
@@ -2086,21 +2130,11 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
                                                       else direct_dest))
 
                 if encrypted:
-                    self._encrypt_image(context, volume, tmp_dir, tmp.name)
-
-                    # For encrypted volumes, we need to import from disk
-                    # because the LUKS encryption was applied to tmp.name
-
-                    store_chunk = self.configuration.rbd_store_chunk_size
-                    chunk_size = store_chunk * units.Mi
-                    order = int(math.log(chunk_size, 2))
-                    args = ['rbd', 'import',
-                            '--pool', self.configuration.rbd_pool,
-                            '--order', order,
-                            tmp.name, volume.name,
-                            '--new-format']
-                    args.extend(self._ceph_args())
-                    self._try_execute(*args)
+                    # Encrypt the fetched raw image and stream it directly to
+                    # RBD via qemu-img, avoiding an intermediate .luks
+                    # tempfile write plus a separate `rbd import`.
+                    self._encrypt_image_and_upload(
+                        context, volume, tmp_dir, tmp.name)
 
         self._resize(volume)
         # We may need to re-enable replication because we have deleted the
