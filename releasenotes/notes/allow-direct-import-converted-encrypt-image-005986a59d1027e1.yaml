@@ -1,0 +1,9 @@
+---
+fixes:
+  - |
+    [Bug 255517](https://bugs.launchpad.net/cinder/+bug/2055517): Improve slow
+    on create encrypted volumes with temp file import.
+    For volume encryption from Glance image case, once we cloned the image
+    down, we do convert and import back to RBD. We now avoid another tempfile
+    write and directly upload image to RBD. And it is now directly upload to
+    RBD with qemu-img command without temprory converted image file generated.

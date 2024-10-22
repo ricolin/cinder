@@ -1818,9 +1818,8 @@ class RBDTestCase(test.TestCase):
                             else:
                                 self.driver.copy_image_to_volume(*args)
 
-    @mock.patch('cinder.volume.drivers.rbd.fileutils.delete_if_exists')
     @mock.patch('cinder.image.image_utils.convert_image')
-    def _copy_image_encrypted(self, mock_convert, mock_temp_delete):
+    def _copy_image_encrypted(self, mock_convert):
         key_mgr = fake_keymgr.fake_api()
         self.mock_object(castellan.key_manager, 'API', return_value=key_mgr)
         key_id = key_mgr.store(self.context, KeyObject())
@@ -1829,24 +1828,21 @@ class RBDTestCase(test.TestCase):
         enc_info = {'encryption_key_id': key_id,
                     'cipher': 'aes-xts-essiv',
                     'key_size': 256}
-        with mock.patch('cinder.volume.volume_utils.check_encryption_provider',
-                        return_value=enc_info), \
-                mock.patch('cinder.volume.drivers.rbd.open'), \
-                mock.patch('os.rename'):
-            with mock.patch.object(tempfile, 'NamedTemporaryFile'):
-                with mock.patch.object(os.path, 'exists') as mock_exists:
-                    mock_exists.return_value = True
-                    with mock.patch.object(image_utils, 'fetch_to_raw'):
-                        with mock.patch.object(self.driver, 'delete_volume'):
-                            with mock.patch.object(self.driver, '_resize'):
-                                mock_image_service = mock.MagicMock()
-                                args = [self.context, self.volume_a,
-                                        mock_image_service, None]
-                                self.driver.copy_image_to_encrypted_volume(
-                                    *args)
-                                mock_temp_delete.assert_called()
-                                self.assertEqual(1,
-                                                 mock_temp_delete.call_count)
+        self.mock_object(cinder.volume.volume_utils,
+                         'check_encryption_provider',
+                         return_value=enc_info)
+        self.mock_object(cinder.volume.drivers.rbd, 'open')
+        self.mock_object(os, 'rename')
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+
+        self.mock_object(image_utils, 'fetch_to_raw')
+        self.mock_object(self.driver, 'delete_volume')
+        self.mock_object(self.driver, '_resize')
+
+        mock_image_service = mock.MagicMock()
+        args = [self.context, self.volume_a, mock_image_service, None]
+        self.driver.copy_image_to_encrypted_volume(*args)
 
     @common_mocks
     def test_copy_image_no_volume_tmp(self):
@@ -1974,6 +1970,54 @@ class RBDTestCase(test.TestCase):
         call_kwargs = mock_fetch_to_raw.call_args[1]
         self.assertIn('direct_dest', call_kwargs)
         self.assertIsNone(call_kwargs['direct_dest'])
+
+    @common_mocks
+    @mock.patch('cinder.image.image_utils.fetch_to_raw')
+    def test_copy_image_encrypted_uses_encrypt_image_and_upload(
+            self, mock_fetch_to_raw):
+        """Encrypted path must stream via _encrypt_image_and_upload.
+
+        Ensures _copy_image_to_volume invokes _encrypt_image_and_upload
+        (direct qemu-img -> rbd:) instead of the legacy _encrypt_image +
+        `rbd import` sequence.
+        """
+        self.cfg.image_conversion_dir = '/var/run/cinder/tmp'
+
+        key_mgr = fake_keymgr.fake_api()
+        self.mock_object(castellan.key_manager, 'API', return_value=key_mgr)
+        key_id = key_mgr.store(self.context, KeyObject())
+        self.volume_a.encryption_key_id = key_id
+
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+        self.mock_object(self.driver, 'delete_volume')
+        self.mock_object(self.driver, '_resize')
+        self.mock_object(self.driver, '_setup_volume')
+
+        mock_image_service = mock.MagicMock()
+        mock_image_service.show.return_value = {
+            'disk_format': 'raw',
+            'size': 1024 * 1024 * 1024,
+        }
+
+        with mock.patch.object(self.driver,
+                               '_encrypt_image_and_upload') as mock_upload, \
+                mock.patch.object(self.driver,
+                                  '_encrypt_image') as mock_legacy, \
+                mock.patch.object(self.driver, '_try_execute') as mock_exec:
+            self.driver.copy_image_to_encrypted_volume(
+                self.context, self.volume_a, mock_image_service,
+                'test-image-id')
+
+            mock_fetch_to_raw.assert_called_once()
+            mock_upload.assert_called_once()
+            upload_args = mock_upload.call_args[0]
+            self.assertIs(self.context, upload_args[0])
+            self.assertIs(self.volume_a, upload_args[1])
+
+            mock_legacy.assert_not_called()
+            for exec_call in mock_exec.call_args_list:
+                self.assertNotIn('import', exec_call.args)
 
     @common_mocks
     def test_copy_image_semaphore_used(self):

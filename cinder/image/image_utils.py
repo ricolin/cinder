@@ -327,7 +327,8 @@ def _get_qemu_convert_cmd(src: str,
                           passphrase_file: Optional[str] = None,
                           compress: bool = False,
                           src_passphrase_file: Optional[str] = None,
-                          disable_sparse: bool = False) -> list[str]:
+                          disable_sparse: bool = False,
+                          cluster_size: Optional[int] = None) -> list[str]:
     if src_passphrase_file is not None:
         if passphrase_file is None:
             message = _("Can't create unencrypted volume %(format)s "
@@ -390,6 +391,8 @@ def _get_qemu_convert_cmd(src: str,
         cmd += ('--object',
                 'secret,id=luks_sec,format=raw,file=%s' % passphrase_file,
                 '-o', 'key-secret=luks_sec')
+        if cluster_size:
+            cmd += ('-o', 'cluster_size=%s' % cluster_size)
 
     cmd, dest = _tune_qemu_convert_for_rbd(cmd, dest)
     cmd += [src, dest]
@@ -432,7 +435,8 @@ def _convert_image(
         compress: bool = False,
         src_passphrase_file: Optional[str] = None,
         disable_sparse: bool = False,
-        src_img_info: Optional[imageutils.QemuImgInfo] = None) -> None:
+        src_img_info: Optional[imageutils.QemuImgInfo] = None,
+        cluster_size: Optional[int] = None) -> None:
     """Convert image to other format.
 
     NOTE: If the qemu-img convert command fails and this function raises an
@@ -453,6 +457,7 @@ def _convert_image(
                                 luks passphrase
     :param src_img_info: a imageutils.QemuImgInfo object from this image,
                             or None
+    :param cluster_size: cluster size of the luks image format
     """
 
     # Check whether O_DIRECT is supported and set '-t none' if it is
@@ -484,7 +489,8 @@ def _convert_image(
                                 passphrase_file=passphrase_file,
                                 compress=compress,
                                 src_passphrase_file=src_passphrase_file,
-                                disable_sparse=disable_sparse)
+                                disable_sparse=disable_sparse,
+                                cluster_size=cluster_size)
 
     start_time = timeutils.utcnow()
 
@@ -563,7 +569,8 @@ def convert_image(source: str,
                   src_passphrase_file: Optional[str] = None,
                   image_id: Optional[str] = None,
                   data: Optional[imageutils.QemuImgInfo] = None,
-                  disable_sparse: bool = False) -> None:
+                  disable_sparse: bool = False,
+                  cluster_size: Optional[int] = None) -> None:
     """Convert image to other format.
 
     NOTE: If the qemu-img convert command fails and this function raises an
@@ -583,6 +590,7 @@ def convert_image(source: str,
     :param compress: compress w/ qemu-img when possible (best effort)
     :param src_passphrase_file: filename containing source volume's
                                 luks passphrase
+    :param cluster_size: cluster size of the luks image format
     :param image_id: the image ID if this is a Glance image, or None
     :param data: a imageutils.QemuImgInfo object from this image, or None
     :raises ImageUnacceptable: when the image fails some format checks
@@ -604,7 +612,9 @@ def convert_image(source: str,
                        compress=compress,
                        src_passphrase_file=src_passphrase_file,
                        disable_sparse=disable_sparse,
-                       src_img_info=data)
+                       src_img_info=data,
+                       cluster_size=cluster_size
+                       )
 
 
 def resize_image(source: str,
