@@ -1896,9 +1896,116 @@ class RBDTestCase(test.TestCase):
         self._copy_image_encrypted()
 
     @common_mocks
-    def test_copy_image_busy_volume(self):
+    @mock.patch('cinder.volume.drivers.rbd.fileutils.delete_if_exists')
+    @mock.patch('cinder.image.image_utils.convert_image')
+    def test_copy_image_busy_volume(self, mock_convert, mock_temp_delete):
+        """Test VolumeIsBusy retry logic during encrypted volume copy.
+
+        The delete_volume retry logic only applies to encrypted volumes
+        since non-encrypted volumes use direct_dest to write directly to RBD.
+        """
         self.cfg.image_conversion_dir = '/var/run/cinder/tmp'
-        self._copy_image(volume_busy=True)
+
+        # Set up encryption
+        key_mgr = fake_keymgr.fake_api()
+        self.mock_object(castellan.key_manager, 'API', return_value=key_mgr)
+        key_id = key_mgr.store(self.context, KeyObject())
+        self.volume_a.encryption_key_id = key_id
+
+        enc_info = {'encryption_key_id': key_id,
+                    'cipher': 'aes-xts-essiv',
+                    'key_size': 256}
+
+        self.mock_object(cinder.volume.volume_utils,
+                         'check_encryption_provider',
+                         return_value=enc_info)
+        self.mock_object(cinder.volume.drivers.rbd, 'open')
+        self.mock_object(os, 'rename')
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+        self.mock_object(image_utils, 'fetch_to_raw')
+        self.mock_object(self.driver, '_resize')
+
+        with mock.patch.object(self.driver, 'delete_volume') as mock_dv:
+            mock_dv.side_effect = exception.VolumeIsBusy("doh")
+            mock_image_service = mock.MagicMock()
+            args = [self.context, self.volume_a, mock_image_service, None]
+            self.assertRaises(
+                exception.VolumeIsBusy,
+                self.driver.copy_image_to_encrypted_volume,
+                *args)
+            self.assertEqual(
+                self.cfg.rados_connection_retries,
+                mock_dv.call_count)
+
+    @common_mocks
+    @mock.patch('cinder.image.image_utils.fetch_to_raw')
+    def test_copy_image_direct_dest(self, mock_fetch_to_raw):
+        """Test direct_dest is passed to fetch_to_raw for non-encrypted."""
+        self.cfg.image_conversion_dir = '/var/run/cinder/tmp'
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+        self.mock_object(self.driver, 'delete_volume')
+        self.mock_object(self.driver, '_resize')
+
+        mock_image_service = mock.MagicMock()
+        mock_image_service.show.return_value = {
+            'disk_format': 'raw',
+            'size': 1024 * 1024 * 1024,
+        }
+
+        self.driver.copy_image_to_volume(
+            self.context, self.volume_a, mock_image_service, 'test-image-id')
+
+        # Verify direct_dest was passed to fetch_to_raw
+        mock_fetch_to_raw.assert_called_once()
+        call_kwargs = mock_fetch_to_raw.call_args[1]
+        self.assertIn('direct_dest', call_kwargs)
+        self.assertIn('rbd:', call_kwargs['direct_dest'])
+        self.assertIn(self.volume_a.name, call_kwargs['direct_dest'])
+
+    @common_mocks
+    @mock.patch('cinder.image.image_utils.fetch_to_raw')
+    def test_copy_image_direct_dest_none_when_encrypted(
+            self, mock_fetch_to_raw):
+        """Test that direct_dest is None for encrypted volumes."""
+        self.cfg.image_conversion_dir = '/var/run/cinder/tmp'
+
+        key_mgr = fake_keymgr.fake_api()
+        self.mock_object(castellan.key_manager, 'API', return_value=key_mgr)
+        key_id = key_mgr.store(self.context, KeyObject())
+        self.volume_a.encryption_key_id = key_id
+
+        enc_info = {'encryption_key_id': key_id,
+                    'cipher': 'aes-xts-essiv',
+                    'key_size': 256}
+
+        self.mock_object(cinder.volume.volume_utils,
+                         'check_encryption_provider',
+                         return_value=enc_info)
+        self.mock_object(cinder.volume.drivers.rbd, 'open')
+        self.mock_object(os, 'rename')
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+        self.mock_object(self.driver, 'delete_volume')
+        self.mock_object(self.driver, '_resize')
+        self.mock_object(image_utils, 'convert_image')
+        self.mock_object(fileutils, 'delete_if_exists')
+
+        mock_image_service = mock.MagicMock()
+        mock_image_service.show.return_value = {
+            'disk_format': 'raw',
+            'size': 1024 * 1024 * 1024,
+        }
+
+        self.driver.copy_image_to_encrypted_volume(
+            self.context, self.volume_a, mock_image_service, 'test-image-id')
+
+        # Verify direct_dest is None for encrypted volumes
+        mock_fetch_to_raw.assert_called_once()
+        call_kwargs = mock_fetch_to_raw.call_args[1]
+        self.assertIn('direct_dest', call_kwargs)
+        self.assertIsNone(call_kwargs['direct_dest'])
 
     @ddt.data(True, False)
     @common_mocks

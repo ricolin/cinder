@@ -2042,42 +2042,54 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
 
         tmp_dir = volume_utils.image_conversion_dir()
 
+        # Build RBD destination URL for direct qemu-img output
+        _, conf, user_id, _ = self._get_config_tuple()
+        rbd_options = ''
+        if user_id:
+            rbd_options += f':id={user_id}'
+        if conf:
+            rbd_options += f':conf={conf}'
+        direct_dest = (
+            f'rbd:{self.configuration.rbd_pool}/{volume.name}{rbd_options}'
+        )
+
+        @utils.retry(exception.VolumeIsBusy,
+                     self.configuration.rados_connection_interval,
+                     self.configuration.rados_connection_retries)
+        def _delete_volume(volume: Volume) -> None:
+            self.delete_volume(volume)
+
+        _delete_volume(volume)
+
         with tempfile.NamedTemporaryFile(dir=tmp_dir) as tmp:
             image_utils.fetch_to_raw(context, image_service, image_id,
                                      tmp.name,
                                      self.configuration.volume_dd_blocksize,
                                      size=volume.size,
-                                     disable_sparse=disable_sparse)
+                                     disable_sparse=disable_sparse,
+                                     direct_dest=(None if encrypted
+                                                  else direct_dest))
 
             if encrypted:
                 self._encrypt_image(context, volume, tmp_dir, tmp.name)
 
-            @utils.retry(exception.VolumeIsBusy,
-                         self.configuration.rados_connection_interval,
-                         self.configuration.rados_connection_retries)
-            def _delete_volume(volume: Volume) -> None:
-                self.delete_volume(volume)
+                chunk_size = self.configuration.rbd_store_chunk_size * units.Mi
+                order = int(math.log(chunk_size, 2))
+                args = ['rbd', 'import',
+                        '--pool', self.configuration.rbd_pool,
+                        '--order', order,
+                        tmp.name, volume.name,
+                        '--new-format']
+                args.extend(self._ceph_args())
+                self._try_execute(*args)
 
-            _delete_volume(volume)
-
-            chunk_size = self.configuration.rbd_store_chunk_size * units.Mi
-            order = int(math.log(chunk_size, 2))
-            # keep using the command line import instead of librbd since it
-            # detects zeroes to preserve sparseness in the image
-            args = ['rbd', 'import',
-                    '--pool', self.configuration.rbd_pool,
-                    '--order', order,
-                    tmp.name, volume.name,
-                    '--new-format']
-            args.extend(self._ceph_args())
-            self._try_execute(*args)
         self._resize(volume)
         # We may need to re-enable replication because we have deleted the
         # original image and created a new one using the command line import.
         try:
             self._setup_volume(volume)
         except Exception:
-            err_msg = (_('Failed to enable image replication'))
+            err_msg = ('Failed to enable image replication')
             raise exception.ReplicationError(reason=err_msg,
                                              volume_id=volume.id)
 

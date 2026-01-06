@@ -1,0 +1,26 @@
+---
+features:
+  - |
+    RBD driver: Added support for direct RBD output during image-to-volume
+    conversion. When copying a Glance image to an RBD volume, ``qemu-img``
+    now writes directly to the RBD volume through the ``direct_dest``
+    parameter, eliminating the converted-output temporary file and subsequent
+    ``rbd import`` step previously used for non-encrypted volumes.
+
+    To match the throughput of the ``rbd import`` tool on network-replicated
+    Ceph clusters, the ``qemu-img convert`` invocation for any ``rbd:``
+    destination is automatically tuned:
+
+    * ``-m 16`` raises the in-flight conversion coroutine count from the qemu
+      default of 8, keeping enough requests pipelined to hide Ceph write
+      latency,
+    * ``-W`` enables out-of-order writes so coroutines do not serialize on
+      the previous write's completion, and
+    * the destination URL is extended with ``rbd_cache=false`` and
+      ``rbd_concurrent_management_ops=20`` to disable librbd's client-side
+      cache for the one-shot conversion and increase the number of
+      concurrent management operations librbd will submit.
+
+    Caller-supplied values for these flags or URL options are preserved.
+    The tuned direct path retains throughput comparable to the previous
+    staged ``rbd import`` path without writing a converted-output tempfile.
