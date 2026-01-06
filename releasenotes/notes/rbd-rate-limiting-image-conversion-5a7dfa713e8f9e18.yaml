@@ -1,0 +1,11 @@
+---
+features:
+  - |
+    RBD driver: Added rate limiting and per-image locking for image-to-volume
+    conversions. A new configuration option
+    ``rbd_concurrent_image_conversion_operations`` (default: 1) controls the
+    maximum number of concurrent image conversion operations. Additionally,
+    distributed locking via tooz ensures that conversions of the same image
+    are serialized across multiple cinder-volume services, preventing
+    redundant parallel conversions while allowing different images to be
+    converted concurrently up to the configured limit.

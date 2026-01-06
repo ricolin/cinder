@@ -43,6 +43,7 @@ except ImportError:
 
 from cinder.common import constants
 from cinder import context
+from cinder import coordination
 from cinder import exception
 from cinder.i18n import _
 from cinder.image import image_utils
@@ -134,7 +135,11 @@ RBD_OPTS = [
                     'to purge volumes tagged for deletion.'),
     cfg.IntOpt('rbd_concurrent_flatten_operations', default=3, min=0,
                help='Number of flatten operations that will run '
-                    'concurrently on this volume service.')
+                    'concurrently on this volume service.'),
+    cfg.IntOpt('rbd_concurrent_image_conversion_operations', default=3, min=0,
+               help='Number of image conversion operations that will run '
+                    'concurrently on this volume service. Set to 0 to '
+                    'disable the limit.')
 ]
 
 CONF = cfg.CONF
@@ -361,6 +366,10 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
         self._semaphore = utils.semaphore_factory(
             limit=self.configuration.rbd_concurrent_flatten_operations,
             concurrent_processes=1)
+        conversion_limit = (
+            self.configuration.rbd_concurrent_image_conversion_operations)
+        self._image_conversion_semaphore = utils.semaphore_factory(
+            limit=conversion_limit, concurrent_processes=1)
 
     def _set_keyring_attributes(self) -> None:
         # The rbd_keyring_conf option is not available for OpenStack usage
@@ -2032,6 +2041,7 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
             finally:
                 fileutils.delete_if_exists(dest_image_path)
 
+    @coordination.synchronized('rbd-image-convert-{image_id}')
     def _copy_image_to_volume(self,
                               context: context.RequestContext,
                               volume: Volume,
@@ -2053,35 +2063,43 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
             f'rbd:{self.configuration.rbd_pool}/{volume.name}{rbd_options}'
         )
 
+        conn_interval = (
+            self.configuration.rados_connection_interval)
+        conn_retries = (
+            self.configuration.rados_connection_retries)
+
         @utils.retry(exception.VolumeIsBusy,
-                     self.configuration.rados_connection_interval,
-                     self.configuration.rados_connection_retries)
+                     conn_interval, conn_retries)
         def _delete_volume(volume: Volume) -> None:
             self.delete_volume(volume)
 
-        _delete_volume(volume)
+        with self._image_conversion_semaphore:
+            with tempfile.NamedTemporaryFile(dir=tmp_dir) as tmp:
+                _delete_volume(volume)
+                blocksize = self.configuration.volume_dd_blocksize
+                image_utils.fetch_to_raw(context, image_service, image_id,
+                                         tmp.name, blocksize,
+                                         size=volume.size,
+                                         disable_sparse=disable_sparse,
+                                         direct_dest=(None if encrypted
+                                                      else direct_dest))
 
-        with tempfile.NamedTemporaryFile(dir=tmp_dir) as tmp:
-            image_utils.fetch_to_raw(context, image_service, image_id,
-                                     tmp.name,
-                                     self.configuration.volume_dd_blocksize,
-                                     size=volume.size,
-                                     disable_sparse=disable_sparse,
-                                     direct_dest=(None if encrypted
-                                                  else direct_dest))
+                if encrypted:
+                    self._encrypt_image(context, volume, tmp_dir, tmp.name)
 
-            if encrypted:
-                self._encrypt_image(context, volume, tmp_dir, tmp.name)
+                    # For encrypted volumes, we need to import from disk
+                    # because the LUKS encryption was applied to tmp.name
 
-                chunk_size = self.configuration.rbd_store_chunk_size * units.Mi
-                order = int(math.log(chunk_size, 2))
-                args = ['rbd', 'import',
-                        '--pool', self.configuration.rbd_pool,
-                        '--order', order,
-                        tmp.name, volume.name,
-                        '--new-format']
-                args.extend(self._ceph_args())
-                self._try_execute(*args)
+                    store_chunk = self.configuration.rbd_store_chunk_size
+                    chunk_size = store_chunk * units.Mi
+                    order = int(math.log(chunk_size, 2))
+                    args = ['rbd', 'import',
+                            '--pool', self.configuration.rbd_pool,
+                            '--order', order,
+                            tmp.name, volume.name,
+                            '--new-format']
+                    args.extend(self._ceph_args())
+                    self._try_execute(*args)
 
         self._resize(volume)
         # We may need to re-enable replication because we have deleted the

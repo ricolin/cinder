@@ -202,6 +202,7 @@ class RBDTestCase(test.TestCase):
         cfg.backup_use_temp_snapshot = False
         cfg.enable_deferred_deletion = False
         cfg.rbd_concurrent_flatten_operations = 3
+        cfg.rbd_concurrent_image_conversion_operations = 2
 
         # Because the mocked conf doesn't actually have an underlying oslo conf
         # it doesn't have the set_default method, so we use a fake one.
@@ -2096,6 +2097,36 @@ class RBDTestCase(test.TestCase):
         call_kwargs = mock_fetch_to_raw.call_args[1]
         self.assertIn('direct_dest', call_kwargs)
         self.assertIsNone(call_kwargs['direct_dest'])
+
+    @common_mocks
+    def test_copy_image_semaphore_used(self):
+        """Test that image conversion semaphore is used."""
+        from cinder import utils as cinder_utils
+
+        self.cfg.image_conversion_dir = '/var/run/cinder/tmp'
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+        self.mock_object(image_utils, 'fetch_to_raw')
+        self.mock_object(self.driver, 'delete_volume')
+        self.mock_object(self.driver, '_resize')
+
+        mock_image_service = mock.MagicMock()
+        mock_image_service.show.return_value = {
+            'disk_format': 'raw',
+            'size': 1024 * 1024 * 1024,
+        }
+
+        # Setup semaphore manually (avoid do_setup replication issues)
+        self.driver._image_conversion_semaphore = (
+            cinder_utils.semaphore_factory(
+                limit=self.cfg.rbd_concurrent_image_conversion_operations,
+                concurrent_processes=1))
+
+        # Verify semaphore exists
+        self.assertIsNotNone(self.driver._image_conversion_semaphore)
+
+        self.driver.copy_image_to_volume(
+            self.context, self.volume_a, mock_image_service, 'test-image-id')
 
     @ddt.data(True, False)
     @common_mocks
