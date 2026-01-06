@@ -237,6 +237,45 @@ def get_qemu_img_version() -> Optional[list[int]]:
     return QEMU_IMG_VERSION
 
 
+def _tune_qemu_convert_for_rbd(cmd: list,
+                               dest: str) -> tuple[list, str]:
+    """Apply bulk-ingest tuning when the qemu-img destination is RBD.
+
+    Default ``qemu-img convert`` parameters serialize writes and enable
+    librbd's client cache, which makes writes to ``rbd:`` destinations
+    several times slower than the ``rbd import`` tool.  When the caller
+    targets an RBD URL we therefore:
+
+      * add ``-m 16`` to raise the in-flight conversion coroutine count
+        (default 8), matching the parallelism ``rbd import`` uses,
+      * add ``-W`` to allow out-of-order writes so coroutines don't
+        serialize on the previous write's completion,
+      * append ``rbd_cache=false`` and
+        ``rbd_concurrent_management_ops=20`` to the destination URL so
+        librbd does not double-buffer the one-shot conversion and can
+        issue more parallel metadata operations.
+
+    Returns the (possibly modified) ``cmd`` and ``dest``.
+    """
+    if not isinstance(dest, str) or not dest.startswith('rbd:'):
+        return cmd, dest
+
+    if '-m' not in cmd:
+        cmd = cmd + ['-m', '16']
+    if '-W' not in cmd:
+        cmd = cmd + ['-W']
+
+    extra = []
+    if 'rbd_cache=' not in dest:
+        extra.append('rbd_cache=false')
+    if 'rbd_concurrent_management_ops=' not in dest:
+        extra.append('rbd_concurrent_management_ops=20')
+    if extra:
+        dest = dest + ':' + ':'.join(extra)
+
+    return cmd, dest
+
+
 def _get_qemu_convert_luks_cmd(src: str,
                                dest: str,
                                out_format: str,
@@ -268,6 +307,7 @@ def _get_qemu_convert_luks_cmd(src: str,
                'file.filename=%s' % src
 
     image_opts = ['--image-opts', src_opts]
+    cmd, dest = _tune_qemu_convert_for_rbd(cmd, dest)
     output_opts = ['-O', 'luks', '-o', 'key-secret=sec2', dest]
 
     command = cmd + obj1 + obj2 + image_opts + output_opts
@@ -349,6 +389,7 @@ def _get_qemu_convert_cmd(src: str,
                 'secret,id=luks_sec,format=raw,file=%s' % passphrase_file,
                 '-o', 'key-secret=luks_sec')
 
+    cmd, dest = _tune_qemu_convert_for_rbd(cmd, dest)
     cmd += [src, dest]
 
     return cmd
@@ -937,11 +978,13 @@ def fetch_to_raw(context: context.RequestContext,
                  project_id: Optional[str] = None,
                  size: Optional[int] = None,
                  run_as_root: bool = True,
-                 disable_sparse: bool = False) -> None:
+                 disable_sparse: bool = False,
+                 direct_dest: Optional[str] = None) -> None:
     fetch_to_volume_format(context, image_service, image_id, dest, 'raw',
                            blocksize, user_id=user_id, project_id=project_id,
                            size=size, run_as_root=run_as_root,
-                           disable_sparse=disable_sparse)
+                           disable_sparse=disable_sparse,
+                           direct_dest=direct_dest)
 
 
 def check_image_conversion_disable(disk_format, volume_format, image_id,
@@ -977,7 +1020,8 @@ def fetch_to_volume_format(context: context.RequestContext,
                            project_id: Optional[str] = None,
                            size: Optional[int] = None,
                            run_as_root: bool = True,
-                           disable_sparse: bool = False) -> None:
+                           disable_sparse: bool = False,
+                           direct_dest: Optional[str] = None) -> None:
     qemu_img = True
     image_meta = image_service.show(context, image_id)
 
@@ -1087,7 +1131,7 @@ def fetch_to_volume_format(context: context.RequestContext,
         disk_format = fixup_disk_format(image_meta['disk_format'])
         LOG.debug("%s was %s, converting to %s", image_id, fmt, volume_format)
 
-        convert_image(tmp, dest, volume_format,
+        convert_image(tmp, direct_dest or dest, volume_format,
                       out_subformat=volume_subformat,
                       src_format=disk_format,
                       run_as_root=run_as_root,

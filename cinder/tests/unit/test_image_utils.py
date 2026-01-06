@@ -570,6 +570,109 @@ class TestConvertImage(test.TestCase):
         log_msg = mock_info_log.call_args.args[0]
         self.assertIn("Converted", log_msg)
 
+    def test__tune_qemu_convert_for_rbd_noop_for_file_dest(self):
+        cmd = ['qemu-img', 'convert', '-O', 'raw']
+        out_cmd, out_dest = image_utils._tune_qemu_convert_for_rbd(
+            list(cmd), '/tmp/foo')
+        self.assertEqual(cmd, out_cmd)
+        self.assertEqual('/tmp/foo', out_dest)
+
+    def test__tune_qemu_convert_for_rbd_noop_for_non_string(self):
+        # Several call sites pass non-string sentinels in tests (and the
+        # helper must not explode on bytes, None, or mock objects).
+        cmd = ['qemu-img', 'convert']
+        for dest in (None, b'rbd:pool/image', mock.sentinel.dest, 42):
+            out_cmd, out_dest = image_utils._tune_qemu_convert_for_rbd(
+                list(cmd), dest)
+            self.assertEqual(cmd, out_cmd)
+            self.assertIs(dest, out_dest)
+
+    def test__tune_qemu_convert_for_rbd_noop_for_empty_dest(self):
+        cmd = ['qemu-img', 'convert']
+        out_cmd, out_dest = image_utils._tune_qemu_convert_for_rbd(
+            list(cmd), '')
+        self.assertEqual(cmd, out_cmd)
+        self.assertEqual('', out_dest)
+
+    def test__tune_qemu_convert_for_rbd_adds_parallelism_and_url_opts(self):
+        cmd = ['qemu-img', 'convert', '-O', 'raw']
+        dest = 'rbd:volumes/volume-x:id=cinder:conf=/etc/ceph/ceph.conf'
+        out_cmd, out_dest = image_utils._tune_qemu_convert_for_rbd(
+            list(cmd), dest)
+        # -m 16 and -W must be appended in order.
+        self.assertIn('-m', out_cmd)
+        idx = out_cmd.index('-m')
+        self.assertEqual('16', out_cmd[idx + 1])
+        self.assertIn('-W', out_cmd)
+        # rbd_cache and rbd_concurrent_management_ops appended with ':'.
+        self.assertTrue(out_dest.endswith(
+            ':rbd_cache=false:rbd_concurrent_management_ops=20'))
+
+    def test__tune_qemu_convert_for_rbd_respects_existing_m_and_W(self):
+        cmd = ['qemu-img', 'convert', '-m', '4', '-W', '-O', 'raw']
+        dest = 'rbd:volumes/volume-x'
+        out_cmd, out_dest = image_utils._tune_qemu_convert_for_rbd(
+            list(cmd), dest)
+        # Existing -m / -W preserved, not duplicated.
+        self.assertEqual(1, out_cmd.count('-m'))
+        self.assertEqual(1, out_cmd.count('-W'))
+        # Caller-supplied -m value is preserved.
+        self.assertIn('4', out_cmd)
+        self.assertNotIn('16', out_cmd)
+        # URL tuning still applied.
+        self.assertIn('rbd_cache=false', out_dest)
+        self.assertIn('rbd_concurrent_management_ops=20', out_dest)
+
+    def test__tune_qemu_convert_for_rbd_respects_existing_url_opts(self):
+        cmd = ['qemu-img', 'convert', '-O', 'raw']
+        dest = ('rbd:volumes/volume-x:rbd_cache=true:'
+                'rbd_concurrent_management_ops=8')
+        out_cmd, out_dest = image_utils._tune_qemu_convert_for_rbd(
+            list(cmd), dest)
+        # -m / -W are still appended because the caller didn't set them.
+        self.assertIn('-m', out_cmd)
+        self.assertIn('-W', out_cmd)
+        # Caller-supplied URL options must not be overwritten.
+        self.assertEqual(dest, out_dest)
+        self.assertIn('rbd_cache=true', out_dest)
+        self.assertNotIn('rbd_cache=false', out_dest)
+
+    def test__get_qemu_convert_cmd_applies_rbd_tuning(self):
+        """End-to-end: tuning is wired into the public command builder."""
+        dest = 'rbd:volumes/volume-x:id=cinder:conf=/etc/ceph/ceph.conf'
+        cmd = image_utils._get_qemu_convert_cmd(
+            '/tmp/src', dest, out_format='raw', src_format='qcow2')
+        self.assertIn('-m', cmd)
+        self.assertIn('16', cmd)
+        self.assertIn('-W', cmd)
+        # The tuned destination URL must be the final positional arg.
+        self.assertTrue(cmd[-1].startswith('rbd:volumes/volume-x:'))
+        self.assertIn('rbd_cache=false', cmd[-1])
+        self.assertIn('rbd_concurrent_management_ops=20', cmd[-1])
+
+    def test__get_qemu_convert_cmd_no_tuning_for_file_dest(self):
+        cmd = image_utils._get_qemu_convert_cmd(
+            '/tmp/src', '/tmp/out.raw',
+            out_format='raw', src_format='qcow2')
+        self.assertNotIn('-m', cmd)
+        self.assertNotIn('-W', cmd)
+        self.assertEqual('/tmp/out.raw', cmd[-1])
+
+    def test__get_qemu_convert_luks_cmd_applies_rbd_tuning(self):
+        """End-to-end: tuning also reaches the LUKS command builder."""
+        dest = 'rbd:volumes/volume-x'
+        cmd = image_utils._get_qemu_convert_luks_cmd(
+            '/tmp/src', dest, out_format='luks',
+            passphrase_file='/tmp/dst.key',
+            src_passphrase_file='/tmp/src.key')
+        self.assertIn('-m', cmd)
+        self.assertIn('16', cmd)
+        self.assertIn('-W', cmd)
+        # Final dest positional must carry the appended URL options.
+        self.assertTrue(cmd[-1].startswith('rbd:volumes/volume-x:'))
+        self.assertIn('rbd_cache=false', cmd[-1])
+        self.assertIn('rbd_concurrent_management_ops=20', cmd[-1])
+
 
 @ddt.ddt
 class TestResizeImage(test.TestCase):
@@ -1315,7 +1418,8 @@ class TestFetchToRaw(test.TestCase):
                                               dest, 'raw', blocksize,
                                               user_id=None, project_id=None,
                                               size=None, run_as_root=True,
-                                              disable_sparse=False)
+                                              disable_sparse=False,
+                                              direct_dest=None)
 
     @mock.patch('cinder.image.image_utils.check_available_space')
     @mock.patch('cinder.image.image_utils.fetch_to_volume_format')
@@ -1340,7 +1444,29 @@ class TestFetchToRaw(test.TestCase):
                                               user_id=user_id, size=size,
                                               project_id=project_id,
                                               run_as_root=run_as_root,
-                                              disable_sparse=False)
+                                              disable_sparse=False,
+                                              direct_dest=None)
+
+    @mock.patch('cinder.image.image_utils.fetch_to_volume_format')
+    def test_direct_dest(self, mock_fetch_to):
+        """Test that direct_dest parameter is passed through."""
+        ctxt = mock.sentinel.context
+        image_service = mock.sentinel.image_service
+        image_id = mock.sentinel.image_id
+        dest = mock.sentinel.dest
+        blocksize = mock.sentinel.blocksize
+        direct_dest = 'rbd:pool/image'
+
+        output = image_utils.fetch_to_raw(ctxt, image_service, image_id,
+                                          dest, blocksize,
+                                          direct_dest=direct_dest)
+        self.assertIsNone(output)
+        mock_fetch_to.assert_called_once_with(ctxt, image_service, image_id,
+                                              dest, 'raw', blocksize,
+                                              user_id=None, project_id=None,
+                                              size=None, run_as_root=True,
+                                              disable_sparse=False,
+                                              direct_dest=direct_dest)
 
 
 class FakeImageService(object):
