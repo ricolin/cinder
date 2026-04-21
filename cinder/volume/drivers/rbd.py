@@ -21,6 +21,7 @@ import errno
 import json
 import math
 import os
+import re
 import tempfile
 import typing
 from typing import Any, Optional, Union
@@ -29,6 +30,7 @@ import urllib.parse
 from castellan import key_manager
 from eventlet import tpool
 from os_brick.initiator import linuxrbd
+from oslo_concurrency import processutils
 from oslo_config import cfg
 from oslo_log import log as logging
 from oslo_service import loopingcall
@@ -347,6 +349,8 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
         self._replication_targets: list = []
         self._target_names: list[str] = []
         self._clone_v2_api_checked: bool = False
+        self._data_pool_config: Optional[str] = None
+        self._metadata_pool_is_ec = False
 
         if self.rbd is not None:
             self.RBD_FEATURE_LAYERING = self.rbd.RBD_FEATURE_LAYERING
@@ -442,6 +446,131 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
         self._do_setup_replication()
         self._active_config = self._get_target_config(self._active_backend_id)
         self._set_default_secret_uuid()
+        self._do_setup_data_pool_check()
+
+    # ------------------------------------------------------------------
+    # EC / rbd_default_data_pool diagnostics
+    #
+    # When RBD is deployed with an erasure-coded data pool, images must
+    # be created with a separate replicated metadata pool and an EC data
+    # pool.  The qemu-img RBD URL accepts only a single pool, so the
+    # caller has to rely on ``rbd_default_data_pool`` (set in the
+    # ``[client]`` section of ceph.conf) to get librbd to place data
+    # objects in the EC pool.  If that config is missing, or the Ceph
+    # client lacks write access to either pool, volume creation fails
+    # late with a cryptic ``Operation not permitted``.
+    #
+    # The helpers below run once at ``do_setup`` time to cache the
+    # relevant state and warn the operator early.  At error time we
+    # consult only the cache, so there is no extra round-trip on the
+    # create hot path.
+    # ------------------------------------------------------------------
+
+    def _get_rbd_default_data_pool(self, client) -> Optional[str]:
+        """Return the client-side rbd_default_data_pool, or None."""
+        try:
+            val = client.cluster.conf_get('rbd_default_data_pool')
+        except Exception as e:
+            LOG.debug('conf_get(rbd_default_data_pool) failed: %s', e)
+            return None
+        if val in (None, ''):
+            return None
+        return val
+
+    def _is_pool_erasure_coded(self, client, pool_name: str) -> bool:
+        """True if pool is EC.  Fail-open: returns False on any error."""
+        try:
+            ret, outbuf, _err = client.cluster.mon_command(
+                json.dumps({'prefix': 'osd pool get',
+                            'pool': pool_name,
+                            'var': 'erasure_code_profile',
+                            'format': 'json'}), b'')
+            if ret != 0:
+                return False
+            data = json.loads(encodeutils.safe_decode(outbuf))
+            profile = data.get('erasure_code_profile')
+            return bool(profile)
+        except Exception as e:
+            LOG.debug('EC check for pool %s failed: %s', pool_name, e)
+            return False
+
+    def _do_setup_data_pool_check(self) -> None:
+        """Cache data-pool related state and warn on misconfiguration."""
+        self._data_pool_config = None
+        self._metadata_pool_is_ec = False
+
+        try:
+            with RADOSClient(self) as client:
+                pool = self.configuration.rbd_pool
+                self._data_pool_config = self._get_rbd_default_data_pool(
+                    client)
+                self._metadata_pool_is_ec = self._is_pool_erasure_coded(
+                    client, pool)
+
+                if self._metadata_pool_is_ec and not self._data_pool_config:
+                    LOG.warning(
+                        'Configured rbd_pool %s is erasure-coded but '
+                        'rbd_default_data_pool is not set in the client '
+                        'ceph configuration.  RBD cannot create images '
+                        'directly in an EC pool; volume creation will '
+                        'fail.  Set rbd_default_data_pool in the '
+                        '[client] section of ceph.conf and point '
+                        'rbd_pool at a replicated metadata pool.', pool)
+        except Exception as e:
+            # Diagnostics must never break driver startup.
+            LOG.debug('data-pool pre-flight skipped: %s', e)
+
+    def _diagnose_rbd_eperm(self) -> Optional[str]:
+        """Return an operator-friendly hint for an EPERM on RBD create.
+
+        Uses only cached values; no mon round-trip.  Returns None when
+        nothing specific can be said (caller re-raises unchanged).  Do not
+        try to inspect the client's auth caps here: the normal ``profile
+        rbd`` mon capability does not permit ``auth get``, even for the
+        client's own entity.
+        """
+        pool = self.configuration.rbd_pool
+        user = self.configuration.rbd_user or 'cinder'
+        entity = user if user.startswith('client.') else 'client.' + user
+        if self._metadata_pool_is_ec and not self._data_pool_config:
+            return (
+                'rbd_pool %s is erasure-coded and '
+                'rbd_default_data_pool is not set.  RBD cannot create '
+                'images directly in an EC pool.  Set '
+                'rbd_default_data_pool in the [client] section of '
+                'ceph.conf and make rbd_pool point at a replicated '
+                'metadata pool.' % pool)
+        if self._data_pool_config:
+            return (
+                'rbd_default_data_pool=%s is set.  Verify that %s has '
+                'RBD write caps on both metadata pool %s and data pool %s, '
+                'for example: "ceph auth caps %s mon \'profile rbd\' '
+                'osd \'profile rbd pool=%s, profile rbd pool=%s, ...\'".'
+                % (self._data_pool_config, entity, pool,
+                   self._data_pool_config, entity, pool,
+                   self._data_pool_config))
+        return None
+
+    @staticmethod
+    def _safe_text(value: Any) -> str:
+        try:
+            if isinstance(value, bytes):
+                return encodeutils.safe_decode(value)
+            return str(value)
+        except Exception:
+            return repr(value)
+
+    @staticmethod
+    def _looks_like_eperm(err: Exception) -> bool:
+        parts = []
+        for attr in ('stderr', 'stdout', 'description'):
+            v = getattr(err, attr, None)
+            if v is not None:
+                parts.append(RBDDriver._safe_text(v))
+        parts.append(RBDDriver._safe_text(err))
+        text = ' '.join(parts).lower()
+        return ('operation not permitted' in text
+                or bool(re.search(r'\beperm\b', text)))
 
     def _set_default_secret_uuid(self):
         # Set secret_uuid to the cluster FSID if missing, should only happen
@@ -1158,7 +1287,17 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
                     'rbd_options': rbd_options
                 },
                 '%sM' % (volume.size * 1024))
-            self._execute(*create_cmd)
+            try:
+                self._execute(*create_cmd)
+            except processutils.ProcessExecutionError as e:
+                if self._looks_like_eperm(e):
+                    hint = self._diagnose_rbd_eperm()
+                    if hint:
+                        LOG.error('RBD encrypted volume create failed: '
+                                  '%s  Hint: %s', e, hint)
+                        raise exception.VolumeBackendAPIException(
+                            data='%s  Hint: %s' % (e, hint))
+                raise
 
     def create_volume(self, volume: Volume) -> dict[str, Any]:
         """Creates a logical volume."""
@@ -1175,13 +1314,21 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
         order = int(math.log(chunk_size, 2))
         vol_name = volume.name
 
-        with RADOSClient(self) as client:
-            self.RBDProxy().create(client.ioctx,
-                                   vol_name,
-                                   size,
-                                   order,
-                                   old_format=False,
-                                   features=client.features)
+        try:
+            with RADOSClient(self) as client:
+                self.RBDProxy().create(client.ioctx,
+                                       vol_name,
+                                       size,
+                                       order,
+                                       old_format=False,
+                                       features=client.features)
+        except self.rbd.PermissionError as e:
+            hint = self._diagnose_rbd_eperm()
+            if hint:
+                LOG.error('RBD volume create failed: %s  Hint: %s', e, hint)
+                raise exception.VolumeBackendAPIException(
+                    data='%s  Hint: %s' % (e, hint))
+            raise
 
         try:
             volume_update = self._setup_volume(volume)
@@ -2082,11 +2229,22 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
                 f.write(passphrase)
 
             chunk_size = self.configuration.rbd_store_chunk_size * units.Mi
-            image_utils.convert_image(src_image_path, rbd_dest,
-                                      'luks', src_format='raw',
-                                      cipher_spec=cipher_spec,
-                                      passphrase_file=pass_file.name,
-                                      cluster_size=chunk_size)
+            try:
+                image_utils.convert_image(
+                    src_image_path, rbd_dest,
+                    'luks', src_format='raw',
+                    cipher_spec=cipher_spec,
+                    passphrase_file=pass_file.name,
+                    cluster_size=chunk_size)
+            except processutils.ProcessExecutionError as e:
+                if self._looks_like_eperm(e):
+                    hint = self._diagnose_rbd_eperm()
+                    if hint:
+                        LOG.error('RBD encrypted create failed: %s '
+                                  'Hint: %s', e, hint)
+                        raise exception.VolumeBackendAPIException(
+                            data='%s  Hint: %s' % (e, hint))
+                raise
 
     @coordination.synchronized('rbd-image-convert-{image_id}')
     def _copy_image_to_volume(self,
@@ -2124,12 +2282,24 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
             with tempfile.NamedTemporaryFile(dir=tmp_dir) as tmp:
                 _delete_volume(volume)
                 blocksize = self.configuration.volume_dd_blocksize
-                image_utils.fetch_to_raw(context, image_service, image_id,
-                                         tmp.name, blocksize,
-                                         size=volume.size,
-                                         disable_sparse=disable_sparse,
-                                         direct_dest=(None if encrypted
-                                                      else direct_dest))
+                try:
+                    image_utils.fetch_to_raw(
+                        context, image_service, image_id,
+                        tmp.name, blocksize,
+                        size=volume.size,
+                        disable_sparse=disable_sparse,
+                        direct_dest=(None if encrypted
+                                     else direct_dest))
+                except processutils.ProcessExecutionError as e:
+                    if self._looks_like_eperm(e):
+                        hint = self._diagnose_rbd_eperm()
+                        if hint:
+                            LOG.error('RBD direct image import '
+                                      'failed: %s  Hint: %s',
+                                      e, hint)
+                            raise exception.VolumeBackendAPIException(
+                                data='%s  Hint: %s' % (e, hint))
+                    raise
 
                 if encrypted:
                     # Encrypt the fetched raw image and stream it directly to

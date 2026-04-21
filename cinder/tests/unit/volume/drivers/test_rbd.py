@@ -15,6 +15,7 @@
 #    under the License.
 
 import errno
+import json
 import math
 import os
 import tempfile
@@ -26,6 +27,7 @@ import uuid
 
 import castellan
 import ddt
+from oslo_concurrency import processutils
 from oslo_utils import fileutils
 from oslo_utils import imageutils
 from oslo_utils import units
@@ -299,6 +301,146 @@ class RBDTestCase(test.TestCase):
         with mock.patch('cinder.volume.drivers.rbd.rados'):
             self.assertRaises(exception.InvalidConfigurationValue,
                               self.driver.check_for_setup_error)
+
+    def test_data_pool_diagnostic_state_initialized_per_driver(self):
+        other_driver = driver.RBDDriver(execute=mock.Mock(),
+                                        configuration=self.cfg)
+
+        self.driver._data_pool_config = 'ec-data'
+        self.driver._metadata_pool_is_ec = True
+
+        self.assertIsNone(other_driver._data_pool_config)
+        self.assertFalse(other_driver._metadata_pool_is_ec)
+
+    @ddt.data(
+        (b'{"erasure_code_profile": "ec-profile"}', True),
+        (b'{"erasure_code_profile": ""}', False),
+        (b'{}', False),
+    )
+    @ddt.unpack
+    def test_is_pool_erasure_coded(self, output, expected):
+        client = mock.Mock()
+        client.cluster.mon_command.return_value = (0, output, b'')
+
+        self.assertEqual(
+            expected,
+            self.driver._is_pool_erasure_coded(client, 'volumes'))
+        command = json.loads(client.cluster.mon_command.call_args.args[0])
+        self.assertEqual('volumes', command['pool'])
+
+    @ddt.data(
+        (-1, b'', b'error'),
+        (0, b'not-json', b''),
+    )
+    @ddt.unpack
+    def test_is_pool_erasure_coded_fail_open(self, ret, output, error):
+        client = mock.Mock()
+        client.cluster.mon_command.return_value = (ret, output, error)
+
+        self.assertFalse(
+            self.driver._is_pool_erasure_coded(client, 'volumes'))
+
+    def test_is_pool_erasure_coded_exception_fail_open(self):
+        client = mock.Mock()
+        client.cluster.mon_command.side_effect = RuntimeError('boom')
+
+        self.assertFalse(
+            self.driver._is_pool_erasure_coded(client, 'volumes'))
+
+    @mock.patch.object(driver, 'RADOSClient')
+    def test_do_setup_data_pool_check_caches_state(self, mock_client):
+        client = mock_client.return_value.__enter__.return_value
+        self.mock_object(self.driver, '_get_rbd_default_data_pool',
+                         return_value='ec-data')
+        self.mock_object(self.driver, '_is_pool_erasure_coded',
+                         return_value=False)
+
+        self.driver._do_setup_data_pool_check()
+
+        self.assertEqual('ec-data', self.driver._data_pool_config)
+        self.assertFalse(self.driver._metadata_pool_is_ec)
+        self.driver._get_rbd_default_data_pool.assert_called_once_with(client)
+
+    @mock.patch.object(driver, 'RADOSClient')
+    @mock.patch.object(driver.LOG, 'warning')
+    def test_do_setup_data_pool_check_warns_for_ec_metadata_pool(
+            self, mock_warning, mock_client):
+        self.mock_object(self.driver, '_get_rbd_default_data_pool',
+                         return_value=None)
+        self.mock_object(self.driver, '_is_pool_erasure_coded',
+                         return_value=True)
+
+        self.driver._do_setup_data_pool_check()
+
+        self.assertTrue(self.driver._metadata_pool_is_ec)
+        self.assertIsNone(self.driver._data_pool_config)
+        mock_warning.assert_called_once()
+
+    @mock.patch.object(driver, 'RADOSClient',
+                       side_effect=RuntimeError('boom'))
+    def test_do_setup_data_pool_check_resets_state_and_fails_open(
+            self, mock_client):
+        self.driver._data_pool_config = 'old-data'
+        self.driver._metadata_pool_is_ec = True
+
+        self.driver._do_setup_data_pool_check()
+
+        self.assertIsNone(self.driver._data_pool_config)
+        self.assertFalse(self.driver._metadata_pool_is_ec)
+
+    def test_diagnose_rbd_eperm_data_pool_caps_hint(self):
+        self.driver._data_pool_config = 'ec-data'
+
+        hint = self.driver._diagnose_rbd_eperm()
+
+        self.assertIn('Verify that client.cinder has RBD write caps', hint)
+        self.assertIn('metadata pool rbd and data pool ec-data', hint)
+        self.assertIn('profile rbd pool=ec-data', hint)
+
+    def test_diagnose_rbd_eperm_preserves_client_prefix(self):
+        self.cfg.rbd_user = 'client.cinder'
+        self.driver._data_pool_config = 'ec-data'
+
+        hint = self.driver._diagnose_rbd_eperm()
+
+        self.assertIn('Verify that client.cinder has RBD write caps', hint)
+        self.assertNotIn('client.client.cinder', hint)
+
+    def test_diagnose_rbd_eperm_ec_metadata_pool(self):
+        self.driver._metadata_pool_is_ec = True
+
+        hint = self.driver._diagnose_rbd_eperm()
+
+        self.assertIn('rbd_pool rbd is erasure-coded', hint)
+        self.assertIn('rbd_default_data_pool is not set', hint)
+
+    @ddt.data(
+        ('stderr', b'qemu-img: Operation not permitted', True),
+        ('stdout', 'rbd: EPERM', True),
+        ('description', 'operation NOT permitted', True),
+        ('stderr', 'permission denied', False),
+    )
+    @ddt.unpack
+    def test_looks_like_eperm(self, attribute, value, expected):
+        error = RuntimeError('conversion failed')
+        setattr(error, attribute, value)
+
+        self.assertEqual(expected, self.driver._looks_like_eperm(error))
+
+    def test_looks_like_eperm_checks_exception_text(self):
+        self.assertTrue(self.driver._looks_like_eperm(
+            RuntimeError('rbd returned EPERM')))
+
+    def test_safe_text_uses_repr_as_fallback(self):
+        class BrokenString:
+            def __str__(self):
+                raise ValueError('cannot stringify')
+
+            def __repr__(self):
+                return 'fallback-text'
+
+        self.assertEqual(
+            'fallback-text', self.driver._safe_text(BrokenString()))
 
     @mock.patch.object(driver, 'rados', mock.Mock())
     @mock.patch.object(driver, 'RADOSClient')
@@ -579,6 +721,33 @@ class RBDTestCase(test.TestCase):
         client.__exit__.assert_called_once_with(None, None, None)
         mock_enable_repl.assert_not_called()
         mock_qos_vers.assert_not_called()
+
+    @common_mocks
+    def test_create_volume_eperm_adds_hint(self):
+        client = self.mock_client.return_value
+        client.__enter__.return_value = client
+        self.mock_rbd.RBD.return_value.create.side_effect = (
+            self.mock_rbd.PermissionError())
+        self.mock_object(self.driver, '_diagnose_rbd_eperm',
+                         return_value='check the data-pool caps')
+
+        error = self.assertRaises(
+            exception.VolumeBackendAPIException,
+            self.driver.create_volume, self.volume_a)
+
+        self.assertIn('check the data-pool caps', str(error))
+
+    @common_mocks
+    def test_create_volume_eperm_without_hint_reraises(self):
+        client = self.mock_client.return_value
+        client.__enter__.return_value = client
+        self.mock_rbd.RBD.return_value.create.side_effect = (
+            self.mock_rbd.PermissionError())
+        self.mock_object(self.driver, '_diagnose_rbd_eperm',
+                         return_value=None)
+
+        self.assertRaises(self.mock_rbd.PermissionError,
+                          self.driver.create_volume, self.volume_a)
 
     @common_mocks
     @mock.patch.object(driver.RBDDriver, '_enable_replication')
@@ -1930,6 +2099,46 @@ class RBDTestCase(test.TestCase):
 
     @common_mocks
     @mock.patch('cinder.image.image_utils.fetch_to_raw')
+    def test_copy_image_direct_dest_eperm_adds_hint(self, mock_fetch_to_raw):
+        self.cfg.image_conversion_dir = '/var/run/cinder/tmp'
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+        self.mock_object(self.driver, 'delete_volume')
+        self.mock_object(self.driver, '_resize')
+        self.mock_object(self.driver, '_diagnose_rbd_eperm',
+                         return_value='check the data-pool caps')
+        mock_fetch_to_raw.side_effect = processutils.ProcessExecutionError(
+            exit_code=1, stderr='rbd: Operation not permitted')
+
+        error = self.assertRaises(
+            exception.VolumeBackendAPIException,
+            self.driver.copy_image_to_volume,
+            self.context, self.volume_a, mock.MagicMock(), 'image-id')
+
+        self.assertIn('check the data-pool caps', str(error))
+
+    @common_mocks
+    @mock.patch('cinder.image.image_utils.fetch_to_raw')
+    def test_copy_image_direct_dest_non_eperm_reraised(
+            self, mock_fetch_to_raw):
+        self.cfg.image_conversion_dir = '/var/run/cinder/tmp'
+        self.mock_object(tempfile, 'NamedTemporaryFile')
+        self.mock_object(os.path, 'exists', return_value=True)
+        self.mock_object(self.driver, 'delete_volume')
+        self.mock_object(self.driver, '_resize')
+        original_error = processutils.ProcessExecutionError(
+            exit_code=1, stderr='rbd: Input/output error')
+        mock_fetch_to_raw.side_effect = original_error
+
+        error = self.assertRaises(
+            processutils.ProcessExecutionError,
+            self.driver.copy_image_to_volume,
+            self.context, self.volume_a, mock.MagicMock(), 'image-id')
+
+        self.assertIs(original_error, error)
+
+    @common_mocks
+    @mock.patch('cinder.image.image_utils.fetch_to_raw')
     def test_copy_image_direct_dest_none_when_encrypted(
             self, mock_fetch_to_raw):
         """Test that direct_dest is None for encrypted volumes."""
@@ -2018,6 +2227,35 @@ class RBDTestCase(test.TestCase):
             mock_legacy.assert_not_called()
             for exec_call in mock_exec.call_args_list:
                 self.assertNotIn('import', exec_call.args)
+
+    @mock.patch('cinder.image.image_utils.convert_image')
+    def test_encrypt_image_and_upload_eperm_adds_hint(self, mock_convert):
+        key_mgr = fake_keymgr.fake_api()
+        self.mock_object(castellan.key_manager, 'API', return_value=key_mgr)
+        key_id = key_mgr.store(self.context, KeyObject())
+        self.volume_a.encryption_key_id = key_id
+        enc_info = {'encryption_key_id': key_id,
+                    'cipher': 'aes-xts-essiv',
+                    'key_size': 256}
+        self.mock_object(cinder.volume.volume_utils,
+                         'check_encryption_provider',
+                         return_value=enc_info)
+        self.mock_object(cinder.volume.drivers.rbd, 'open')
+        pass_file = mock.MagicMock()
+        pass_file.__enter__.return_value.name = '/passfile'
+        self.mock_object(tempfile, 'NamedTemporaryFile',
+                         return_value=pass_file)
+        self.mock_object(self.driver, '_diagnose_rbd_eperm',
+                         return_value='check the data-pool caps')
+        mock_convert.side_effect = processutils.ProcessExecutionError(
+            exit_code=1, stderr='rbd: Operation not permitted')
+
+        error = self.assertRaises(
+            exception.VolumeBackendAPIException,
+            self.driver._encrypt_image_and_upload,
+            self.context, self.volume_a, '/tmp', '/tmp/source')
+
+        self.assertIn('check the data-pool caps', str(error))
 
     @common_mocks
     def test_copy_image_semaphore_used(self):
@@ -3534,6 +3772,34 @@ class RBDTestCase(test.TestCase):
                 '-o', 'cluster_size=4194304',
                 'rbd:rbd/%s' % self.volume_c.name,
                 '12288M')
+
+    @mock.patch('tempfile.NamedTemporaryFile')
+    def test_create_encrypted_volume_eperm_adds_hint(self, mock_temp_file):
+        mock_temp_file.return_value.__enter__.return_value.name = '/passfile'
+        key_mgr = fake_keymgr.fake_api()
+        self.mock_object(castellan.key_manager, 'API', return_value=key_mgr)
+        key_id = key_mgr.store(self.context, KeyObject())
+        self.volume_c.encryption_key_id = key_id
+        enc_info = {'encryption_key_id': key_id,
+                    'cipher': 'aes-xts-essiv',
+                    'key_size': 256}
+        self.mock_object(cinder.volume.volume_utils,
+                         'check_encryption_provider',
+                         return_value=enc_info)
+        self.mock_object(cinder.volume.drivers.rbd, 'open')
+        self.mock_object(self.driver, '_diagnose_rbd_eperm',
+                         return_value='check the data-pool caps')
+        self.mock_object(
+            self.driver, '_execute',
+            side_effect=processutils.ProcessExecutionError(
+                exit_code=1, stderr='rbd: Operation not permitted'))
+
+        error = self.assertRaises(
+            exception.VolumeBackendAPIException,
+            self.driver._create_encrypted_volume,
+            self.volume_c, self.context)
+
+        self.assertIn('check the data-pool caps', str(error))
 
     @mock.patch('cinder.objects.Volume.get_by_id')
     @mock.patch('cinder.db.volume_glance_metadata_get', return_value={})
